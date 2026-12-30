@@ -45,6 +45,17 @@ def get_acquisition_datetime(ds):
     time = ds.AcquisitionTime.split('.')[0]
     return datetime.strptime(date + time, "%Y%m%d%H%M%S")
 
+def get_scan_start_datetime(ds):
+    """Return the series start, which is the decay correction reference for DecayCorrection = START"""
+    date = getattr(ds, 'SeriesDate', None) or ds.StudyDate
+    scan_start = datetime.strptime(date + ds.SeriesTime.split('.')[0], "%Y%m%d%H%M%S")
+    acquisition_date = getattr(ds, 'AcquisitionDate', None) or ds.StudyDate
+    acquisition = datetime.strptime(acquisition_date + ds.AcquisitionTime.split('.')[0], "%Y%m%d%H%M%S")
+    if scan_start > acquisition:
+        # Post-processing can overwrite the series time, so it is not the scan start
+        raise ValueError("Series time is later than the acquisition time, so the scan start is unknown.")
+    return scan_start
+
 def get_injection_datetime(info):
     date = info.RadiopharmaceuticalStartTime
     if '.' in date:
@@ -72,17 +83,23 @@ def extract_suv_metadata(ds):
     patient_weight_kg = float(ds.PatientWeight)
     patient_weight_g = patient_weight_kg * 1000
     
-    # Time difference calculation and decay correction
-    if is_decay_corrected:
+    # Decay the dose to the time that the pixel values refer to
+    decay_correction = getattr(ds, 'DecayCorrection', None)
+    if is_decay_corrected and decay_correction not in ('ADMIN', 'START'):
+        raise ValueError(f"DecayCorrection is '{decay_correction}', expected 'ADMIN' or 'START'.")
+
+    if is_decay_corrected and decay_correction == 'ADMIN':
+        # Pixel values are already corrected to the injection time
         decay_corrected_dose = injected_dose
     else:
+        reference_datetime = get_scan_start_datetime(ds) if is_decay_corrected else acquisition_datetime
         decay_constant = np.log(2) / half_life
         inj_time = get_injection_datetime(info)
-        inj_datetime = datetime.combine(acquisition_datetime.date(), inj_time.time())
-        if inj_datetime > acquisition_datetime:
+        inj_datetime = datetime.combine(reference_datetime.date(), inj_time.time())
+        if inj_datetime > reference_datetime:
             inj_datetime -= timedelta(days=1)
         
-        delta_seconds = (acquisition_datetime - inj_datetime).total_seconds()
+        delta_seconds = (reference_datetime - inj_datetime).total_seconds()
         decay_corrected_dose = injected_dose * np.exp(-decay_constant * delta_seconds)
     
     return {
